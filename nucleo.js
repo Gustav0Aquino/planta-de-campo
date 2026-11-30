@@ -851,6 +851,119 @@ function fotosSincronizadas(obraId){
   }).catch(function(){ return { fotos: [], envios: [], ultimoEnvio: null, autor: null, sincronizadoEm: null }; });
 }
 
+/* ------------------------------------------------ HERANÇA na troca de líder (Gustavo, 25/11/2026)
+   "Um assume a obra do outro e não perde as anotações e consegue sincronizar as fotos" (Coca Itabirito).
+   Quando um líder abre a obra para MARCAR num aparelho que ainda não tem NADA dela (nenhuma peça, nenhuma
+   ocorrência, nenhuma foto), a planta começa de onde o último envio confirmado parou:
+     - peças e ocorrências do último envio completo desta planta (qualquer líder);
+     - TODAS as fotos já enviadas da obra (de todos os envios), gravadas no banco da planta como JÁ ENVIADAS
+       (não voltam no próximo ENVIAR; a peça fica verde cheio; não entram em "fotos que faltam").
+   Aparelho que já tem qualquer dado desta obra NUNCA é sobrescrito. Sem sinal ou sem envio: abre como sempre.
+   O que foi herdado fica em <chave>:herdado. -> Promise<{herdou, motivo, de, arquivo, pecas, ocs, fotos}> */
+function contarMarcas(reg, oc){
+  var p = 0, o = 0;
+  Object.keys(reg || {}).forEach(function(k){ var st = (reg[k] || {}).st; if(st && st !== "pendente") p++; });
+  if(Array.isArray(oc)) o = oc.length;
+  else Object.keys(oc || {}).forEach(function(k){ if(oc[k] && !oc[k].apagada) o++; });
+  return { pecas: p, ocs: o };
+}
+function gravarFotosNaPlanta(banco, fotos){
+  return new Promise(function(ok, falha){
+    var r = indexedDB.open(banco, 1);
+    r.onupgradeneeded = function(e){ var db = e.target.result;
+      if(!db.objectStoreNames.contains("fotos")){ var st = db.createObjectStore("fotos", { keyPath: "id", autoIncrement: true }); st.createIndex("peca", "peca", { unique: false }); } };
+    r.onsuccess = function(){ var db = r.result;
+      if(!db.objectStoreNames.contains("fotos")){ db.close(); return falha(new Error("banco da planta sem loja de fotos")); }
+      var tx = db.transaction("fotos", "readwrite"), st = tx.objectStore("fotos"), agora = new Date().toISOString();
+      fotos.forEach(function(f){
+        st.add({ peca: f.peca, alvo: f.alvo || null, quando: f.quando || agora, nome: f.nome || null, blob: f.blob,
+                 tamanho: (f.blob && f.blob.size) || 0, enviada: true, enviadaEm: agora, herdada: true, origem: "herdada", arquivoEnvio: f.arquivo || null });
+      });
+      tx.oncomplete = function(){ db.close(); ok(fotos.length); };
+      tx.onerror = function(){ var e = tx.error; db.close(); falha(e || new Error("falha ao gravar as fotos")); };
+    };
+    r.onerror = function(){ falha(r.error || new Error("não abriu o banco da planta")); };
+  });
+}
+/* 25/11/2026 (tarde) — VOLTA do líder / revezamento (Fábio <-> Danilo): o teste do Gustavo mostrou que quem
+   RETOMA a obra num aparelho que já tem dados não recebia nada do outro. Agora, se o último envio confirmado é de
+   OUTRA pessoa (e ainda não foi juntado neste aparelho), o aparelho JUNTA, sem apagar nada:
+     - peça: o que o outro concluiu (ou iniciou) e aqui está pendente/sem registro entra; concluída aqui fica;
+       andamento aqui e concluída lá -> concluída (a do outro). Pendente lá e feita aqui -> fica feita (igual à Rotina);
+     - ocorrência: a que não existe aqui entra (como enviada); a que já existe aqui fica como está;
+     - foto: toda foto já enviada da obra que não está aqui (pelo nome) entra como JÁ ENVIADA.
+   O que o aparelho tem e ainda não enviou continua lá e sai no próximo ENVIAR. */
+function juntarReg(meu, deles){
+  var n = 0, out = meu || {};
+  Object.keys(deles || {}).forEach(function(k){
+    var e = deles[k] || {}, d = out[k], se = e.st || "pendente", sd = (d && d.st) || "pendente";
+    if(se === "pendente") return;
+    if(sd === "pendente" || (sd === "andamento" && se === "concluido")){ out[k] = JSON.parse(JSON.stringify(e)); n++; }
+  });
+  return n;
+}
+function juntarOc(meu, deles, agora){
+  var n = 0, out = (meu && typeof meu === "object" && !Array.isArray(meu)) ? meu : {};
+  if(deles && !Array.isArray(deles)) Object.keys(deles).forEach(function(k){
+    var e = deles[k]; if(!e || !e.txt || out[k]) return;
+    var c = JSON.parse(JSON.stringify(e)); c.enviada = true; c.enviadaEm = c.enviadaEm || agora; out[k] = c; n++;
+  });
+  return { oc: out, n: n };
+}
+function chaveFoto(f){ return f.nome || [f.peca, f.alvo || "", f.quando || ""].join("|"); }
+function mesmaPessoa(env, eu){
+  if(!eu) return false;
+  if(env.autorEmail && eu.email) return String(env.autorEmail).toLowerCase() === String(eu.email).toLowerCase();
+  return !!(env.lider && eu.nome && String(env.lider).toLowerCase() === String(eu.nome).toLowerCase());
+}
+function herdarObra(o, info, deps, aoProgresso){
+  if(!info) return Promise.resolve({ herdou: false, motivo: "planta sem adaptador" });
+  return Promise.all([lerEstadoPlanta(info), fotosDoBanco(info.banco)]).then(function(x){
+    var est = x[0], fotosJa = x[1];
+    if(fotosJa === null) return { herdou: false, motivo: "não deu para ler as fotos do aparelho" };
+    var temDados = !!((est && est.marcadas) || (fotosJa && fotosJa.length));
+    var jaJuntado = null; try{ jaJuntado = JSON.parse(localStorage.getItem(info.chave + ":herdado") || "null"); }catch(e){}
+    /* 30/11/2026: quem JÁ tem dados no aparelho (líder trabalhando) não recebe o aviso vermelho "Não marque nada" se a
+       rede falhar aqui: só não junta agora e tenta de novo na próxima abertura. O aviso fica para o aparelho vazio. */
+    var tentativa = ultimoEnvioConfirmado(o, deps).then(function(env){
+      if(!env.achou) return { herdou: false, motivo: env.motivo || "nenhum envio" };
+      if(temDados){
+        if(mesmaPessoa(env, deps.eu)) return { herdou: false, motivo: "o último envio é deste líder" };
+        if(jaJuntado && jaJuntado.arquivo === env.arquivo) return { herdou: false, motivo: "esse envio já foi juntado" };
+      }
+      var m = contarMarcas(env.reg, env.oc);
+      if(!m.pecas && !m.ocs) return { herdou: false, motivo: "último envio sem nada marcado" };
+      /* fotos: todas as já enviadas desta planta (cada envio leva só as novas) */
+      return planoDeSincronia(o, deps).then(function(plano){
+        return sincronizarFotos(o, plano, deps, aoProgresso);
+      }).then(function(rs){
+        return fotosSincronizadas(o.id).then(function(s){ return { rs: rs, fotos: s.fotos }; });
+      }).then(function(y){
+        if(y.rs.falhas && y.rs.falhas.some(function(f){ return f.tipo !== "arquivo_ruim"; }))
+          throw new Error("não baixei todos os envios da obra (" + y.rs.falhas.length + " falha(s) de rede). Nada foi trazido; tente com sinal melhor.");
+        var tem = {}; (fotosJa || []).forEach(function(f){ tem[chaveFoto(f)] = 1; });
+        var fotos = (y.fotos || []).filter(function(f){ if(!f.blob || !f.peca || tem[chaveFoto(f)]) return false; tem[chaveFoto(f)] = 1; return true; });
+        /* 1º as fotos: se falharem, nada de peças (igual ao RECUPERAR da planta) */
+        return gravarFotosNaPlanta(info.banco, fotos).then(function(nf){
+          var d = null; try{ d = JSON.parse(localStorage.getItem(info.chave) || "null"); }catch(e){}
+          if(!d || typeof d !== "object") d = { v: 1, lider: "", reg: {}, ocultos: {} };
+          var agora = new Date().toISOString(), ocAqui = null;
+          try{ ocAqui = JSON.parse(localStorage.getItem(info.chave + ":oc") || "null"); }catch(e){}
+          d.v = d.v || 1; d.reg = d.reg || {}; d.ocultos = d.ocultos || {}; if(!d.lider) d.lider = env.lider || "";
+          var np = juntarReg(d.reg, env.reg || {}), jo = juntarOc(ocAqui, env.oc || {}, agora);
+          var h = { de: env.lider || null, autor: env.autor || null, arquivo: env.arquivo, exportadoEm: env.exportadoEm || null,
+                    em: agora, modo: temDados ? "juntou" : "herdou", pecas: temDados ? np : m.pecas, ocs: temDados ? jo.n : m.ocs, fotos: nf };
+          localStorage.setItem(info.chave, JSON.stringify(d));
+          localStorage.setItem(info.chave + ":oc", JSON.stringify(jo.oc));
+          localStorage.setItem(info.chave + ":herdado", JSON.stringify(h));
+          return { herdou: true, modo: h.modo, de: h.de, autor: h.autor, arquivo: h.arquivo, pecas: h.pecas, ocs: h.ocs, fotos: nf };
+        });
+      });
+    });
+    return temDados ? tentativa.catch(function(e){ return { herdou: false, motivo: "aparelho já tem dados; não juntou agora (" + (e && e.message || e) + ")" }; }) : tentativa;
+  });
+}
+
 /* Planta de DEMONSTRAÇÃO ("Ver como" do ADM, só no teste): a planta inteira, tocável, mas isolada (CHAVE e banco
    com sufixo ":simulacao"/"-simulacao") e sem envio (o compartilhar recusa). Sai com limparConsulta. */
 function htmlDeSimulacao(html){
@@ -976,7 +1089,7 @@ window.Nucleo = {
   versao: "0.3-lab",
   carregarAcessos: carregarAcessos, carregarEditores: carregarEditores,
   perfilDaConta: perfilDaConta, listasDaConta: listasDaConta, editorDaObra: editorDaObra,
-  identidadeDaPlanta: identidadeDaPlanta, arquivamentoAtivo: function(){ return ARQUIVAMENTO_ATIVO; }, prazoArquivo: prazoArquivo, adiarArquivo: adiarArquivo, provarArquivamento: provarArquivamento, arquivarObra: arquivarObra, obrasParaArquivar: obrasParaArquivar, temNoAparelho: temNoAparelho, htmlDeSimulacao: htmlDeSimulacao, carregarAjustes: carregarAjustes, novoAjuste: novoAjuste, pastaHistorico: pastaHistorico, historicoDosLideres: historicoDosLideres, pendenciaDoAparelho: pendenciaDoAparelho, lembrarPlanta: lembrarPlanta, temPendencia: temPendencia, parteDoNome: parteDoNome, apagarFotosSincronizadas: apagarFotosSincronizadas, nomeDoLiderNaPlanta: nomeDoLiderNaPlanta, planoDeSincronia: planoDeSincronia, sincronizarFotos: sincronizarFotos, fotosSincronizadas: fotosSincronizadas,   carregarTrocas: carregarTrocas, pastaTrocas: pastaTrocas, novaTroca: novaTroca, podeAssumir: podeAssumir, podeMarcar: podeMarcar, resolverNome: resolverNome,
+  identidadeDaPlanta: identidadeDaPlanta, arquivamentoAtivo: function(){ return ARQUIVAMENTO_ATIVO; }, prazoArquivo: prazoArquivo, adiarArquivo: adiarArquivo, provarArquivamento: provarArquivamento, arquivarObra: arquivarObra, obrasParaArquivar: obrasParaArquivar, temNoAparelho: temNoAparelho, htmlDeSimulacao: htmlDeSimulacao, carregarAjustes: carregarAjustes, novoAjuste: novoAjuste, pastaHistorico: pastaHistorico, historicoDosLideres: historicoDosLideres, pendenciaDoAparelho: pendenciaDoAparelho, lembrarPlanta: lembrarPlanta, temPendencia: temPendencia, parteDoNome: parteDoNome, apagarFotosSincronizadas: apagarFotosSincronizadas, nomeDoLiderNaPlanta: nomeDoLiderNaPlanta, herdarObra: herdarObra, planoDeSincronia: planoDeSincronia, sincronizarFotos: sincronizarFotos, fotosSincronizadas: fotosSincronizadas,   carregarTrocas: carregarTrocas, pastaTrocas: pastaTrocas, novaTroca: novaTroca, podeAssumir: podeAssumir, podeMarcar: podeMarcar, resolverNome: resolverNome,
   modoDaObra: modoDaObra, formatoDaPlanta: formatoDaPlanta,
   envioComecou: envioComecou, envioTerminou: envioTerminou, observar: observar, estadoEnvio: estadoEnvio,
   infoDaPlanta: infoDaPlanta, lerEstadoPlanta: lerEstadoPlanta,
