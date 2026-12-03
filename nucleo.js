@@ -717,8 +717,14 @@ function htmlDeConsulta(html, envio){
     + "window.PLANTA_CONSULTA=true;"
     + "Object.defineProperty(navigator,'share',{configurable:true,value:function(){return Promise.reject(new DOMException('Só consulta','AbortError'));}});"
     + "Object.defineProperty(navigator,'canShare',{configurable:true,value:function(){return false;}});"
-    + "document.addEventListener('click',function(e){var t=e.target&&e.target.closest&&e.target.closest('g.peca,#b-enviar,#faixa-fotos,#b-oc,#b-dados,#p-oc,#p-desfazer,#o-nova,#o-foto-bt,#env-abrir,#env-so-fotos,#env-fila-bt,[data-foto],.b-foto,input[type=file]');"
-    + "if(t){e.stopPropagation();e.preventDefault();try{parent.Nucleo&&parent.Nucleo._avisoConsulta&&parent.Nucleo._avisoConsulta(t.matches&&t.matches('g.peca')?t.id:null);}catch(_){}}},true);"
+    /* 03/12/2026 (Gustavo): na consulta, o ponto da ocorrência (g.oc) e a escolha na lista "Qual peça ou ocorrência?"
+       (1.05+, pontos amontoados) também abrem as fotos na galeria da casca, em vez da ficha da planta (que não tem foto) */
+    + "document.addEventListener('click',function(e){var t=e.target&&e.target.closest&&e.target.closest('g.peca,g.oc[data-oc],#escolha [data-oc],#escolha [data-id],#b-enviar,#faixa-fotos,#b-oc,#b-dados,#p-oc,#p-desfazer,#o-nova,#o-foto-bt,#env-abrir,#env-so-fotos,#env-fila-bt,[data-foto],.b-foto,input[type=file]');"
+    + "if(t){e.stopPropagation();e.preventDefault();"
+    + "var es=document.getElementById('escolha'),fx=es&&es.contains(t)&&es.querySelector('.esc-top button');"
+    + "var id=t.getAttribute('data-oc')||(es&&es.contains(t)?t.getAttribute('data-id'):null)||(t.matches&&t.matches('g.peca')?t.id:null);"
+    + "if(fx)setTimeout(function(){if(!es.hidden&&document.contains(fx)&&es.contains(fx))fx.click();},0);"
+    + "try{parent.Nucleo&&parent.Nucleo._avisoConsulta&&parent.Nucleo._avisoConsulta(id);}catch(_){}}},true);"
     + "}catch(e){}})();<\/script>"
     + "<style>#b-enviar,#faixa-fotos,#faixa-par,#f-env,#b-oc,#b-dados,#p-oc,#p-desfazer,#o-nova,#o-foto-bt,.b-foto,input[type=file]{display:none!important}</style>";   /* #faixa-par: na consulta as fotos não ficam na planta, a conta dela sairia errada (ensaio 19/11) */
   var i = h.search(/<head[^>]*>/i), fim = i < 0 ? 0 : i + h.match(/<head[^>]*>/i)[0].length;
@@ -839,6 +845,15 @@ function apagarFotosSincronizadas(obraIds){
   }).catch(function(){ return 0; });
 }
 /* -> Promise<{fotos:[...com blob], envios:[...], ultimoEnvio, autor, sincronizadoEm}> */
+/* 03/12/2026: foto de ocorrência é ANTES ou DEPOIS pelo nome (_OC-ANTES_, _EXTRA-DEPOIS_ …); null se não diz */
+function etapaDaFotoOc(f){ var m = /_(?:EXTRA|OC)-(ANTES|DEPOIS)_/.exec((f && f.nome) || ""); return m ? m[1] : null; }
+/* ocorrências ("oc-…") que têm ANTES e DEPOIS entre as fotos sincronizadas */
+function ocsComPar(fotos){
+  var x = {}, out = [];
+  (fotos || []).forEach(function(f){ var e = f.alvo === "oc" && etapaDaFotoOc(f); if(!e) return; (x[f.peca] = x[f.peca] || {})[e] = 1; });
+  for(var k in x) if(x.hasOwnProperty(k) && x[k].ANTES && x[k].DEPOIS) out.push(k);
+  return out.sort();
+}
 function fotosSincronizadas(obraId){
   return abrirBancoFotos().then(function(db){
     return Promise.all([todosDaObra(db, "fotos", obraId), todosDaObra(db, "envios", obraId)]).then(function(x){
@@ -916,12 +931,53 @@ function mesmaPessoa(env, eu){
   if(env.autorEmail && eu.email) return String(env.autorEmail).toLowerCase() === String(eu.email).toLowerCase();
   return !!(env.lider && eu.nome && String(env.lider).toLowerCase() === String(eu.nome).toLowerCase());
 }
+/* 03/12/2026 (avaliação do Codex): "aparelho vazio" só quando NADA desta obra existe aqui. Contar peças marcadas não
+   basta: ocorrência apagada ou sem texto, peça desfeita, ocultos, registro de envio da planta (":envios", ":okEnvio",
+   ":lote"...), envio que começou e não confirmou na casca, ou dado que não dá para ler, tudo isso é "tem dados".
+   Na dúvida é "tem dados": o pior caso é o líder novo ver como pendente o que veio do anterior (antes de 03/12 era
+   sempre assim), nunca um "Tudo enviado" escondendo o que não subiu. -> null se vazio, ou o motivo. */
+var CHAVES_DE_USO = [":oc", ":envios", ":okEnvio", ":lote", ":ultimoLote", ":erros", ":antesRecuperar", ":passos", ":herdado"];
+function motivoNaoVazio(o, info, fotosJa){
+  if(fotosJa === null) return "não deu para ler as fotos do aparelho";
+  if(fotosJa && fotosJa.length) return "tem fotos";
+  var raw = null; try{ raw = localStorage.getItem(info.chave); }catch(e){ return "não deu para ler o aparelho"; }
+  if(raw){
+    var j; try{ j = JSON.parse(raw); }catch(e){ return "registro da planta ilegível"; }
+    if(!j || typeof j !== "object") return "registro da planta em formato desconhecido";
+    var r = "reg" in j ? j.reg : j;
+    if(!r || typeof r !== "object" || Array.isArray(r)) return "registro da planta em formato desconhecido";
+    if(Object.keys(r).length) return "tem peças registradas";
+    if(j.ocultos && typeof j.ocultos === "object" && Object.keys(j.ocultos).length) return "tem itens ocultos";
+  }
+  for(var i = 0; i < CHAVES_DE_USO.length; i++){
+    var v = null; try{ v = localStorage.getItem(info.chave + CHAVES_DE_USO[i]); }catch(e){ return "não deu para ler o aparelho"; }
+    if(v === null || v === "") continue;
+    if(CHAVES_DE_USO[i] === ":oc"){
+      var oc; try{ oc = JSON.parse(v); }catch(e){ return "ocorrências ilegíveis"; }
+      if(oc === null) continue;
+      if(typeof oc !== "object") return "ocorrências em formato desconhecido";
+      if(Array.isArray(oc) ? oc.length : Object.keys(oc).length) return "tem ocorrências (mesmo apagadas)";
+      continue;
+    }
+    return "a planta já registrou uso (" + CHAVES_DE_USO[i] + ")";
+  }
+  var s = estadoGuardado(o.id);
+  if(Object.keys(pendentesDe(s)).length || s.lote || s.confirmado) return "a casca já tem envio desta obra neste aparelho";
+  return null;
+}
+/* o que um aparelho VAZIO fica tendo depois de herdar só o envio remoto (mesma regra de juntarReg/juntarOc) */
+function resumoSoDoEnvio(env){
+  var reg = {}; juntarReg(reg, env.reg || {});
+  var jo = juntarOc(null, env.oc || {}, "x");
+  return resumoDados(reg, jo.oc);
+}
 function herdarObra(o, info, deps, aoProgresso){
   if(!info) return Promise.resolve({ herdou: false, motivo: "planta sem adaptador" });
   return Promise.all([lerEstadoPlanta(info), fotosDoBanco(info.banco)]).then(function(x){
     var est = x[0], fotosJa = x[1];
     if(fotosJa === null) return { herdou: false, motivo: "não deu para ler as fotos do aparelho" };
-    var temDados = !!((est && est.marcadas) || (fotosJa && fotosJa.length));
+    var naoVazio = motivoNaoVazio(o, info, fotosJa);
+    var temDados = !!((est && est.marcadas) || naoVazio);
     var jaJuntado = null; try{ jaJuntado = JSON.parse(localStorage.getItem(info.chave + ":herdado") || "null"); }catch(e){}
     /* 30/11/2026: quem JÁ tem dados no aparelho (líder trabalhando) não recebe o aviso vermelho "Não marque nada" se a
        rede falhar aqui: só não junta agora e tenta de novo na próxima abertura. O aviso fica para o aparelho vazio. */
@@ -955,8 +1011,39 @@ function herdarObra(o, info, deps, aoProgresso){
                     em: agora, modo: temDados ? "juntou" : "herdou", pecas: temDados ? np : m.pecas, ocs: temDados ? jo.n : m.ocs, fotos: nf };
           localStorage.setItem(info.chave, JSON.stringify(d));
           localStorage.setItem(info.chave + ":oc", JSON.stringify(jo.oc));
+          /* 03/12/2026 (teste do Gustavo, Farroupilha): no aparelho VAZIO tudo o que veio JÁ está no SharePoint (é o
+             envio do líder anterior). Sem isto a planta mostrava "6 peça(s) e 4 ocorrência(s) depois do último envio" e a
+             casca "Não enviado", mandando o líder novo reenviar o que o anterior já enviou. A planta conta o "depois do
+             último envio" pela lista CHAVE+":envios" (hora deste aparelho: o que ele marcar depois conta como novo) e a
+             casca pelo "confirmado" (conteúdo = reg+oc herdados, data = a do envio no SharePoint). Quando o aparelho já
+             tinha dados ("juntou"), nada muda: o que era dele continua pendente até ele enviar. */
+          /* 03/12/2026 (Codex): só certifica o que é EXATAMENTE o envio remoto. Se, relendo agora, o aparelho ficou com
+             qualquer coisa a mais ou diferente (outra aba marcou durante o download, ocorrência local, etc.), ou se a casca
+             registrou um envio nesse meio-tempo, não certifica nada: fica pendente como antes de 03/12. */
+          var sAgora = estadoGuardado(o.id), lst = [];
+          try{ lst = JSON.parse(localStorage.getItem(info.chave + ":envios") || "[]") || []; }catch(e){ lst = null; }
+          var soRemoto = Array.isArray(lst) && !lst.length && !temDados && resumoDados(d.reg, jo.oc) === resumoSoDoEnvio(env)
+                         && !Object.keys(pendentesDe(sAgora)).length && !sAgora.lote && !sAgora.confirmado;
+          h.certificado = soRemoto;
           localStorage.setItem(info.chave + ":herdado", JSON.stringify(h));
-          return { herdou: true, modo: h.modo, de: h.de, autor: h.autor, arquivo: h.arquivo, pecas: h.pecas, ocs: h.ocs, fotos: nf };
+          if(soRemoto){
+            /* hora do envio = a da exportação do líder anterior (o que ele marcou é do mesmo relógio, sempre antes dela); se
+               o relógio dele estava adiantado, vale a deste aparelho, para nada marcado aqui depois sumir do "pendente" */
+            var emEnv = (env.exportadoEm && String(env.exportadoEm) < agora) ? String(env.exportadoEm) : agora;
+            /* json = nome do arquivo real (a planta mostra "deve aparecer o arquivo X (N foto(s) dentro)" no ENVIAR); sem
+               sinais de HTML porque a planta põe isso em innerHTML (avaliação do Codex) */
+            var nomeArq = String(env.arquivo || "").replace(/[<>&"']/g, ""), mf = /_(\d+)fotos/i.exec(nomeArq);
+            lst.push({ em: emEnv, json: nomeArq || null, fotos: mf ? +mf[1] : 0, herdado: true, de: env.lider || null, arquivo: env.arquivo });
+            localStorage.setItem(info.chave + ":envios", JSON.stringify(lst.slice(-30)));
+            var partes = env.partes || null, rec = []; for(var k = 1; k <= (partes || 0); k++) rec.push(k);
+            var s = sAgora;
+            s.confirmado = { em: env.confirmadoEm || agora, arquivos: env.arquivos || [env.arquivo], parte: env.parte || null, partes: partes,
+                             recebidas: rec, exportadoEm: env.exportadoEm || null, completo: true, dados: resumoSoDoEnvio(env),
+                             herdado: { de: env.lider || null, autor: env.autor || null } };
+            delete s.alteracao;
+            guardarEstado(o.id, s);
+          }
+          return { herdou: true, modo: h.modo, certificado: soRemoto, de: h.de, autor: h.autor, arquivo: h.arquivo, pecas: h.pecas, ocs: h.ocs, fotos: nf };
         });
       });
     });
@@ -1089,7 +1176,7 @@ window.Nucleo = {
   versao: "0.3-lab",
   carregarAcessos: carregarAcessos, carregarEditores: carregarEditores,
   perfilDaConta: perfilDaConta, listasDaConta: listasDaConta, editorDaObra: editorDaObra,
-  identidadeDaPlanta: identidadeDaPlanta, arquivamentoAtivo: function(){ return ARQUIVAMENTO_ATIVO; }, prazoArquivo: prazoArquivo, adiarArquivo: adiarArquivo, provarArquivamento: provarArquivamento, arquivarObra: arquivarObra, obrasParaArquivar: obrasParaArquivar, temNoAparelho: temNoAparelho, htmlDeSimulacao: htmlDeSimulacao, carregarAjustes: carregarAjustes, novoAjuste: novoAjuste, pastaHistorico: pastaHistorico, historicoDosLideres: historicoDosLideres, pendenciaDoAparelho: pendenciaDoAparelho, lembrarPlanta: lembrarPlanta, temPendencia: temPendencia, parteDoNome: parteDoNome, apagarFotosSincronizadas: apagarFotosSincronizadas, nomeDoLiderNaPlanta: nomeDoLiderNaPlanta, herdarObra: herdarObra, planoDeSincronia: planoDeSincronia, sincronizarFotos: sincronizarFotos, fotosSincronizadas: fotosSincronizadas,   carregarTrocas: carregarTrocas, pastaTrocas: pastaTrocas, novaTroca: novaTroca, podeAssumir: podeAssumir, podeMarcar: podeMarcar, resolverNome: resolverNome,
+  identidadeDaPlanta: identidadeDaPlanta, arquivamentoAtivo: function(){ return ARQUIVAMENTO_ATIVO; }, prazoArquivo: prazoArquivo, adiarArquivo: adiarArquivo, provarArquivamento: provarArquivamento, arquivarObra: arquivarObra, obrasParaArquivar: obrasParaArquivar, temNoAparelho: temNoAparelho, htmlDeSimulacao: htmlDeSimulacao, carregarAjustes: carregarAjustes, novoAjuste: novoAjuste, pastaHistorico: pastaHistorico, historicoDosLideres: historicoDosLideres, pendenciaDoAparelho: pendenciaDoAparelho, lembrarPlanta: lembrarPlanta, temPendencia: temPendencia, parteDoNome: parteDoNome, apagarFotosSincronizadas: apagarFotosSincronizadas, nomeDoLiderNaPlanta: nomeDoLiderNaPlanta, herdarObra: herdarObra, planoDeSincronia: planoDeSincronia, sincronizarFotos: sincronizarFotos, fotosSincronizadas: fotosSincronizadas, etapaDaFotoOc: etapaDaFotoOc, ocsComPar: ocsComPar,   carregarTrocas: carregarTrocas, pastaTrocas: pastaTrocas, novaTroca: novaTroca, podeAssumir: podeAssumir, podeMarcar: podeMarcar, resolverNome: resolverNome,
   modoDaObra: modoDaObra, formatoDaPlanta: formatoDaPlanta,
   envioComecou: envioComecou, envioTerminou: envioTerminou, observar: observar, estadoEnvio: estadoEnvio,
   infoDaPlanta: infoDaPlanta, lerEstadoPlanta: lerEstadoPlanta,

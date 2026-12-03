@@ -575,10 +575,11 @@ function abrirConsulta(o, it){
     return (ant ? descarregarPlanta().then(function(){ return Nucleo.limparConsulta(ant); }) : Promise.resolve()).then(function(){
       OBRA = o;
       CONSULTA = { obra: o.id, chave: c.chave, banco: c.banco, envio: env, identidade: Nucleo.identidadeDaPlanta(html), encerrada: !!o.encerrada_em,
+        verdeOc: html.indexOf("function ocParOk(") >= 0,   /* 03/12: a planta pinta de verde a ocorrência com ANTES+DEPOIS (Sumaré): a consulta mostra igual */
         faixa: "Só consulta · Responsável: " + resp + " · Último envio confirmado: " + dataHora(env.confirmadoEm) + (env.autor ? " · Enviado por " + env.autor : "") };
       tela(null); document.title = "Consulta · " + o.nome;
       $("faixa-nome").textContent = (MODO === "teste" ? "TESTE · " : "") + o.nome.replace(/^TESTE · /, "");
-      PLANTA_INFO = null; $("planta").onload = null;
+      PLANTA_INFO = null; $("planta").onload = function(){ $("planta").onload = null; pintarOcsConsulta(); };
       faixaEnvio();
       $("planta").srcdoc = c.html;
       atualizarBotaoFotos();
@@ -621,7 +622,34 @@ function sairDaConsulta(){ var c = CONSULTA; CONSULTA = null; fecharGaleria(); $
 /* 0.3 (Gustavo, 18/11): Sincronizar fotos. As fotos vêm dos envios da obra no SharePoint e ficam guardadas
    neste aparelho (consulta e histórico). Nada aqui marca nem envia. */
 var GALERIA_URLS = [];
-function nomePeca(id){ return String(id || "sem peça").replace(/^peca-/, ""); }
+function nomePeca(id){
+  /* 03/12/2026: foto de ocorrência ("oc-…") aparece como "Ocorrência nº N · texto", com o oc do envio consultado */
+  if(/^oc-/.test(id || "")){
+    var oc = (CONSULTA && CONSULTA.envio && CONSULTA.envio.oc) || {}, x = oc[id];
+    if(!x && oc.length) x = oc.filter(function(o){ return o && o.id === id; })[0];
+    /* texto puro: quem mostra em HTML tem que passar por esc() (avaliação do Codex, 03/12) */
+    if(x && x.apagada) return "Ocorrência" + (x.n != null ? " nº " + x.n : "") + " (apagada)";
+    if(x) return "Ocorrência" + (x.n != null ? " nº " + x.n : "") + (x.txt ? " · " + String(x.txt).slice(0, 60) : "");
+    return "Ocorrência";
+  }
+  return String(id || "sem peça").replace(/^peca-/, "");
+}
+/* 03/12/2026 (Gustavo): na consulta da planta que pinta a ocorrência com ANTES+DEPOIS de verde (Sumaré), a casca
+   pinta igual com as fotos SINCRONIZADAS (o banco da planta na consulta é vazio). Só CSS dentro do iframe da consulta. */
+function pintarOcsConsulta(){
+  if(!CONSULTA || !CONSULTA.verdeOc || !OBRA || typeof Nucleo.ocsComPar !== "function") return;   /* núcleo de versão antiga no cache: não pinta */
+  var c = CONSULTA;
+  Nucleo.fotosSincronizadas(OBRA.id).then(function(s){
+    if(CONSULTA !== c) return;
+    var d = null; try{ d = $("planta").contentDocument; }catch(e){}
+    if(!d || !d.head) return;
+    var st = d.getElementById("consulta-oc-verde") || d.createElement("style"); st.id = "consulta-oc-verde";
+    /* id escapado (não removido): aspas ou barra no id não podem virar o id de outro ponto (avaliação do Codex) */
+    var cssStr = function(k){ return window.CSS && CSS.escape ? CSS.escape(String(k)) : String(k).replace(/[^a-zA-Z0-9_-]/g, function(c){ return "\\" + c.charCodeAt(0).toString(16) + " "; }); };
+    st.textContent = Nucleo.ocsComPar(s.fotos).map(function(k){ return '.oc[data-oc="' + cssStr(k) + '"] circle{fill:#0f7b34!important}'; }).join("\n");
+    if(!st.parentNode) d.head.appendChild(st);
+  });
+}
 function atualizarBotaoFotos(){
   var b = $("b-fotos"); if(!CONSULTA || !OBRA || CONSULTA.simulacao){ b.hidden = true; return; }
   var o = OBRA; b.hidden = false;
@@ -658,7 +686,7 @@ function sincronizarFotosDaObra(){
         if(r.falhas.length) aviso("Sincronizei " + r.fotos + " foto(s)." + (rede ? " " + rede + " envio(s) não baixaram: toque em Sincronizar de novo com sinal melhor." : "")
           + (ruins ? " " + ruins + " arquivo(s) da pasta estão estragados e foram pulados: avise o Gustavo." : ""), "erro", [{ txt: "OK", fn: function(){ aviso(null); } }]);
         else { aviso("✓ " + r.fotos + " foto(s) nova(s) sincronizada(s).", "ok"); avisoSome(4000); }
-        atualizarBotaoFotos(); abrirGaleria(null);
+        atualizarBotaoFotos(); pintarOcsConsulta(); abrirGaleria(null);
       });
     });
   }).catch(function(e){
@@ -680,14 +708,15 @@ function abrirGaleria(pecaId){
     $("gal-todas").hidden = !pecaId;
     var G = $("gal-grade"); G.replaceChildren();
     var lista = pecaId ? s.fotos.filter(function(f){ return f.peca === pecaId; }) : s.fotos;
-    if(pecaId && !lista.length){ var v = document.createElement("p"); v.className = "vazio"; v.textContent = "Esta peça não tem foto nos envios sincronizados."; G.appendChild(v); }
+    if(pecaId && !lista.length){ var v = document.createElement("p"); v.className = "vazio"; v.textContent = (/^oc-/.test(pecaId) ? "Esta ocorrência" : "Esta peça") + " não tem foto nos envios sincronizados."; G.appendChild(v); }
     var atual = null;
     lista.forEach(function(f){
       if(f.peca !== atual){ atual = f.peca; var h = document.createElement("h3"); h.textContent = nomePeca(f.peca); G.appendChild(h); }
       var u = URL.createObjectURL(f.blob); GALERIA_URLS.push(u);
       var fig = document.createElement("figure"), im = document.createElement("img"), cap = document.createElement("figcaption");
       im.src = u; im.alt = nomePeca(f.peca) + " " + (f.alvo || ""); im.loading = "lazy";
-      cap.textContent = (f.alvo === "ini" ? "antes" : f.alvo === "fim" ? "depois" : (f.alvo || "")) + (f.quando ? " · " + dataHora(f.quando) : "");
+      var eoc = f.alvo === "oc" && typeof Nucleo.etapaDaFotoOc === "function" ? Nucleo.etapaDaFotoOc(f) : null;   /* 03/12: ocorrência diz antes/depois pelo nome da foto */
+      cap.textContent = (f.alvo === "ini" ? "antes" : f.alvo === "fim" ? "depois" : eoc ? eoc.toLowerCase() : f.alvo === "oc" ? "ocorrência" : (f.alvo || "")) + (f.quando ? " · " + dataHora(f.quando) : "");
       fig.append(im, cap); fig.onclick = function(){ $("foto-grande-img").src = u; $("foto-grande-txt").textContent = nomePeca(f.peca) + " · " + cap.textContent; $("foto-grande").hidden = false; };
       G.appendChild(fig);
     });
@@ -699,7 +728,7 @@ Nucleo._avisoConsulta = function(pecaId){
     var o = OBRA;
     Nucleo.fotosSincronizadas(o.id).then(function(s){
       if(s.fotos.some(function(f){ return f.peca === pecaId; })){ abrirGaleria(pecaId); return; }
-      aviso(s.fotos.length ? "Só consulta · esta peça não tem foto nos envios sincronizados."
+      aviso(s.fotos.length ? "Só consulta · " + (/^oc-/.test(pecaId) ? esc(nomePeca(pecaId)) + " não tem foto" : "esta peça não tem foto") + " nos envios sincronizados."
                            : "Só consulta · para ver as fotos, toque em <b>Sincronizar fotos</b> lá em cima.", "");
       avisoSome(4500);
     });
@@ -733,6 +762,9 @@ function abrirObra(o, opc){
       : Promise.resolve(null);
     herdar.then(function(h){
     if(OBRA !== sessao) return;
+    /* 03/12/2026: o progresso da herança ("Trazendo o que já foi feito…") troca para a tela de mensagem; sem voltar
+       aqui a planta carregava escondida e a tela ficava parada em "Abrindo…" (achado no laboratório da Farroupilha) */
+    tela(null);
     if(h && h.herdou) registro("herança " + o.id + ": " + h.pecas + " peça(s), " + h.ocs + " ocorrência(s), " + h.fotos + " foto(s) de " + (h.de || "?") + " (" + h.arquivo + ")");
     Nucleo.nomeDoLiderNaPlanta(o, perfil(), ctxObras(), PLANTA_INFO);
     faixaEnvio();
